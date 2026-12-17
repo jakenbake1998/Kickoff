@@ -42,7 +42,7 @@ from typing import Optional
 import numpy as np
 from scipy import ndimage, signal
 
-VERSION = "0.5.77"
+VERSION = "0.5.78"
 
 # ---------------------------------------------------------------- constants
 
@@ -5217,7 +5217,8 @@ def fcpxml_to_xml(src, out):
         tc0 = fcp_time(sq.get("tcStart"))
         items = []
         dur = fcp_time(sq.get("duration"))
-        flatten(list(sq.find("spine")), lambda t: t, (0.0, dur or 1e9), 0, items)
+        # spine offsets count from the sequence's start timecode (01:00:00:00 in Final Cut), not from 0
+        flatten(list(sq.find("spine")), lambda t: t - tc0, (0.0, dur or 1e9), 0, items)
         # tracks: lanes keep their order (primary storyline on V1, higher lanes above; audio by lane,
         # nearest the picture first), a clip going down a track when it would overlap
         el = ET.SubElement(kids, "sequence", id="sequence-%d" % nseq)
