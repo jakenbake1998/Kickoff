@@ -503,6 +503,7 @@ button:disabled{opacity:.45;cursor:default;filter:none}
 .convok{margin:0;font-weight:700;color:var(--good)}
 .convleft{margin:0;font-size:12.5px;color:var(--muted)}
 .convbtns{display:flex;gap:8px;flex-wrap:wrap}
+.convdest{margin:2px 0 14px}
 .convfail{margin:0;font-size:13px;color:var(--bad)}
 .hbtns .histbtn{margin-left:0}
 .custom{justify-self:start;margin:6px 0 0!important;padding:6px 12px!important;font-size:12.5px;color:var(--accent)!important;border:1px solid color-mix(in srgb,var(--accent) 50%,transparent)!important;background:none}
@@ -870,6 +871,7 @@ button:disabled{opacity:.45;cursor:default;filter:none}
       <div class="convdone" id="convDone" hidden>
         <p class="convok" id="convOk"></p>
         <p class="convleft" id="convLeft"></p>
+        <div class="convdest" id="convDest" hidden></div>
         <div class="convbtns"><button class="pri" id="convOpen">Open</button><button class="pri" id="convBring" hidden title="Click once Premiere has the new project open">Bring the edit into Premiere</button><button id="convShow">Show in Finder</button><button class="quiet" id="convAgain">Convert another</button></div>
       </div>
       <p class="convfail" id="convFail" hidden></p>
@@ -1004,35 +1006,33 @@ button:disabled{opacity:.45;cursor:default;filter:none}
     optSummary();
   }
   var prDir = "";                  // "" = next to the XML (a Premiere folder beside a folder named XML)
-  var prNext = true;               // the "Next to the XML" box: on, the folder choice is greyed out
-  function setPrDir(d) {
-    prDir = d || "";
+  var prNext = true;               // "Next to the XML" is on; prDir is kept so switching back needs no new pick
+  function setPrDir(d) {            // a picked folder switches to it; none keeps what was there
+    if (d) { prDir = d; prNext = false; }
     renderDests();
     optSummary();
   }
   // "Export XML to" / "Premiere project saves to": the default or a folder, both always showing
-  function prControl() {            // the Premiere project: a "Next to the XML" box, else a folder
+  function prControl() {            // the Premiere project: [Next to the XML | Choose folder…], like Export XML to
     var box = el("div", { class: "dest" });
     box.appendChild(el("span", { class: "k" }, "Premiere project saves to"));
-    var row = el("div", { class: "prrow" });
-    var lab = el("label", { class: "chk" });
-    var cb = el("input", { type: "checkbox" });
-    cb.checked = prNext;
-    lab.appendChild(cb); lab.appendChild(document.createTextNode(" Next to the XML"));
-    lab.title = "When the XML folder is called XML, a Premiere folder beside it";
-    var pick = el("button", { type: "button", class: "pickdir" + (!prNext && prDir ? " on" : "") },
-      !prNext && prDir ? esc(base(prDir)) : "Choose a folder…");
-    pick.disabled = prNext || running();
-    pick.title = prNext ? "Uncheck Next to the XML to pick a folder" : "Pick a folder";
-    if (running()) { cb.disabled = true; lab.title = "Available when the run finishes"; }
-    cb.addEventListener("change", function () {
-      prNext = cb.checked;
-      if (prNext) setPrDir("");
-      else { renderDests(); optSummary(); post({ cmd: "pick", target: "prproj" }); }
+    var seg = el("div", { class: "seg", role: "group" }), mine = !prNext && prDir;
+    var def = el("button", { type: "button", class: mine ? "" : "on" }, "Next to the XML");
+    def.title = "When the XML folder is called XML, a Premiere folder beside it";
+    // a folder picked before is remembered: one click goes back to it, a click while it's on picks another
+    var pick = el("button", { type: "button", class: mine ? "on" : "" }, prDir ? esc(base(prDir)) : "Choose folder…");
+    pick.title = mine ? "Click to pick a different folder" : prDir ? "Save it in " + prDir : "Pick a folder";
+    [def, pick].forEach(function (b) {
+      if (running()) { b.disabled = true; b.title = "Available when the run finishes"; }
     });
-    pick.addEventListener("click", function () { if (!running() && !prNext) post({ cmd: "pick", target: "prproj" }); });
-    row.appendChild(lab); row.appendChild(pick); box.appendChild(row);
-    if (!prNext && prDir) { var pth = el("span", { class: "path" }, esc(prDir)); pth.title = prDir; box.appendChild(pth); }
+    def.addEventListener("click", function () { if (!running()) { prNext = true; renderDests(); optSummary(); } });
+    pick.addEventListener("click", function () {
+      if (running()) return;
+      if (!mine && prDir) { prNext = false; renderDests(); optSummary(); }
+      else post({ cmd: "pick", target: "prproj" });
+    });
+    seg.appendChild(def); seg.appendChild(pick); box.appendChild(seg);
+    if (mine) { var pth = el("span", { class: "path" }, esc(prDir)); pth.title = prDir; box.appendChild(pth); }
     return box;
   }
   function destControl(which) {
@@ -3219,7 +3219,30 @@ button:disabled{opacity:.45;cursor:default;filter:none}
   }
 
   // the Convert window: one edit file into another format (--mode convert-<format>), saved next to it
-  var conv = { src: "", kind: "", to: "", busy: false, result: null, err: "" };
+  var conv = { src: "", kind: "", to: "", busy: false, result: null, err: "", prDir: "", prNext: true };
+  // where the converted Premiere project goes, picked before it's opened: [Next to the original | Choose folder…]
+  function convDest() {
+    var h = $("convDest"), r = conv.result;
+    h.hidden = !r || r.to !== "prproj" || !$("convBring").hidden;
+    h.innerHTML = ""; if (h.hidden) return;
+    var box = el("div", { class: "dest" }), mine = !conv.prNext && conv.prDir;
+    box.appendChild(el("span", { class: "k" }, "Save the Premiere project to"));
+    var seg = el("div", { class: "seg", role: "group" });
+    var def = el("button", { type: "button", class: mine ? "" : "on" }, "Next to the original");
+    def.title = r.dir;
+    var pick = el("button", { type: "button", class: mine ? "on" : "" }, conv.prDir ? esc(base(conv.prDir)) : "Choose folder…");
+    pick.title = mine ? "Click to pick a different folder" : conv.prDir ? "Save it in " + conv.prDir : "Pick a folder";
+    def.addEventListener("click", function () { conv.prNext = true; convDest(); });
+    pick.addEventListener("click", function () {
+      if (!mine && conv.prDir) { conv.prNext = false; convDest(); }
+      else post({ cmd: "pick", target: "prproj" });
+    });
+    seg.appendChild(def); seg.appendChild(pick); box.appendChild(seg);
+    var where = mine ? conv.prDir : r.dir, pth = el("span", { class: "path" }, esc(where));
+    pth.title = where; box.appendChild(pth);
+    h.appendChild(box);
+  }
+  function convPrDir() { return !conv.prNext && conv.prDir ? conv.prDir : conv.result.dir; }
   var CONV_NAMES = { xml: "XML", fcpxml: "FCPXML", drp: "DaVinci project", prproj: "Premiere project" };
   function convKind(p) {
     var x = (p.split(".").pop() || "").toLowerCase();
@@ -3241,7 +3264,7 @@ button:disabled{opacity:.45;cursor:default;filter:none}
       : resolve ? "Uses DaVinci Resolve Studio in the background. Have it open with no window waiting on you."
       : conv.kind === "prproj" ? "Cuts, nests and audio come over. Effects, titles and transitions stay behind."
       : conv.kind === "fcpxml" ? "Cuts and audio come over, and missing media is found on your drives. Titles and effects stay behind."
-      : conv.to === "prproj" ? "Makes a Premiere project next to the file and opens it in Premiere." : "";
+      : conv.to === "prproj" ? "Makes a Premiere project where you choose and opens it in Premiere." : "";
     $("convGo").textContent = conv.to === "syncaudio" ? "Add synced audio" : "Convert";
     $("convGo").disabled = conv.busy || !conv.kind || !conv.to || running();
     $("convGoRow").hidden = conv.busy || !!conv.result;
@@ -3280,14 +3303,15 @@ button:disabled{opacity:.45;cursor:default;filter:none}
     if (code === 0 && r && r.outputs && r.outputs.length) {
       var many = r.outputs.length > 1;
       $("convOk").textContent = "\u2713 " + (r.to === "prproj" ? "Ready for Premiere"
-        : many ? "Saved " + r.outputs.length + " " + CONV_NAMES[r.to] + " files, one per timeline"
-        : "Saved " + base(r.outputs[0])) + " next to the original";
+        : (many ? "Saved " + r.outputs.length + " " + CONV_NAMES[r.to] + " files, one per timeline"
+        : "Saved " + base(r.outputs[0])) + " next to the original");
       $("convLeft").textContent = (r.notes && r.notes.length ? r.notes.join(". ") + ". " : "") +
         (r.offline ? r.offline + " clips came in offline." : "");
       $("convOpen").hidden = r.to === "xml" || r.to === "fcpxml" || r.to === "syncaudio";
       $("convBring").hidden = true;
       $("convOpen").textContent = r.to === "drp" ? "Open in Resolve" : "Open in Premiere";
       $("convDone").hidden = false;
+      convDest();
     } else {
       conv.result = null;
       $("convFail").textContent = conv.err || "Kickoff couldn't convert that file.";
@@ -3300,9 +3324,10 @@ button:disabled{opacity:.45;cursor:default;filter:none}
     if (r.to === "prproj") {
       // Premiere drops an XML that arrives while it's still opening the project, so after opening it
       // there's a second step: one click hands the edit to the project that's now open
-      post({ cmd: "premiere", path: r.premiere, projectDir: r.dir });
+      post({ cmd: "premiere", path: r.premiere, projectDir: convPrDir() });
       $("convOpen").hidden = true;
       $("convBring").hidden = false;
+      convDest();
       $("convLeft").textContent = "When Premiere has the project open, click Bring the edit into Premiere.";
     } else post({ cmd: "report", path: r.outputs[0] });
   });
@@ -3356,6 +3381,7 @@ button:disabled{opacity:.45;cursor:default;filter:none}
       if (target === "convert") convSet(paths[0]);
       else if (target === "xml") slopPicked(paths[0]);
       else if (target === "export") setXmlDir(paths[0]);
+      else if (target === "prproj" && !$("convOv").hidden) { conv.prDir = paths[0]; conv.prNext = false; convDest(); }
       else if (target === "prproj") setPrDir(paths[0]);
       else add(paths, target, row);
     },
