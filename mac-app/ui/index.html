@@ -2475,6 +2475,9 @@ button:disabled{opacity:.45;cursor:default;filter:none}
       if (k === "names") Object.keys(s.names).forEach(function (n) { if (obj.names[n]) s.names[n] = obj.names[n]; });
       else s[k] = obj[k];
     });
+    // choices with no default of their own: where proxies are made, and the Razer's addresses
+    if (obj && typeof obj === "object") ["proxies_auto", "proxies_where", "proxies_res", "proxies_pick", "razer_url", "razer_sync_url"]
+      .forEach(function (k) { if (obj[k] !== undefined && obj[k] !== null) s[k] = obj[k]; });
     settings = s;
     if (!Array.isArray(s.templates)) s.templates = [];
     if (s.template >= s.templates.length) s.template = -1;

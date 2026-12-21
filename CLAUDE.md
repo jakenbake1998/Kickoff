@@ -32,6 +32,8 @@ python3 musicsync.py /tmp/synth/clips          # add --rebuild when running it a
 python3 tests/check.py /tmp/synth/expected.json "/tmp/synth/clips/Kickoff Exports/sync_report.csv"
 python3 tests/stress_passes.py                  # takes with restarts: must be 0 wrong
 python3 tests/long_take.py                      # 30-minute takes with many plays
+python3 tests/check_convert.py                  # Convert there and back (give it XMLs to check those too)
+node tests/panel_test.js                        # the Premiere panel's proxies and import, Premiere stubbed
 ```
 Judge sync changes by **zero wrong placements**. A clip that's set aside with a reason is better than one placed in the wrong spot.
 
