@@ -18,8 +18,10 @@ import copy
 import concurrent.futures as cf
 import csv
 import datetime
+import filecmp
 import fractions
 import hashlib
+import html
 import json
 import math
 import os
@@ -6247,13 +6249,23 @@ def fcpxml_prep(src, out, near=None):
     m = re.search(r'<fcpxml version="(\d+)\.(\d+)"', text)
     if m and (int(m.group(1)), int(m.group(2))) > (1, 11):
         text = text.replace(m.group(0), '<fcpxml version="1.11"', 1)
+    lengths = {}                                 # src -> the length the edit says that file has
+    try:
+        for a in ET.fromstring(text.encode("utf-8")).iter("asset"):
+            mr = a.find("media-rep")
+            lengths[(mr.get("src") if mr is not None else None) or a.get("src")] = fcp_time(a.get("duration"))
+    except (ET.ParseError, ValueError):
+        pass
     srcs = sorted(set(re.findall(r'src="(file://[^"]+)"', text)))
-    missing = {}
+    missing = {}                                 # src as written in the file -> the path it names
     for u in srcs:
-        p = url_to_path(u.replace("file://localhost", "file://"))
-        if not os.path.exists(p):           # matched by name without the extension: a camera's .MP4
-            missing.setdefault(os.path.splitext(os.path.basename(p))[0].lower(), []).append(u)   # can be FCP's .mov
+        p = url_to_path(html.unescape(u).replace("file://localhost", "file://"))
+        if not os.path.exists(p):
+            missing[u] = p
     if missing:
+        # matched by name without the extension: a camera's .MP4 can be Final Cut's .mov
+        key = lambda p: os.path.splitext(os.path.basename(p))[0].lower()
+        names = collections.Counter(key(p) for p in missing.values())
         here = near or os.path.dirname(os.path.abspath(src.rstrip("/")))
         if here.endswith(".fcpxmld"):
             here = os.path.dirname(here)
@@ -6265,25 +6277,61 @@ def fcpxml_prep(src, out, near=None):
             roots += [os.path.join("/Volumes", v) for v in sorted(os.listdir("/Volumes"))
                       if not v.startswith(".") and os.path.join("/Volumes", v) not in roots
                       and not os.path.islink(os.path.join("/Volumes", v))]
-        found = {}
+        cands = collections.defaultdict(list)
         for root in roots:
             for dp, dns, fns in os.walk(root):
                 dns[:] = [d for d in dns if not d.startswith(".") and not re.search(r"(?i)prox(y|ies)|render|cache", d)
                           and dp.count(os.sep) - root.count(os.sep) < 7]
                 for fn in fns:
                     k, ext = os.path.splitext(fn.lower())
-                    if k in missing and k not in found and ext in MEDIA_EXT | AUDIO_EXT:
-                        found[k] = os.path.join(dp, fn)
-                if len(found) == len(missing):
-                    break
-            if len(found) == len(missing):
+                    if k in names and not fn.startswith(".") and ext in MEDIA_EXT | AUDIO_EXT:
+                        full = os.path.join(dp, fn)
+                        if full not in cands[k]:
+                            cands[k].append(full)
+            if all(len(cands[k]) >= n for k, n in names.items()):
                 break
-        for k, us in missing.items():
-            if k in found:
-                for u in us:
-                    text = text.replace('src="%s"' % u, 'src="%s"' % path_to_url(found[k], []).replace("file://localhost", "file://"))
+
+        def alike(a, b):
+            """How many folders in a row, from the file up, two paths share."""
+            x, y = (os.path.dirname(p).lower().split(os.sep)[::-1] for p in (a, b))
+            return next((i for i, (m_, n_) in enumerate(zip(x, y)) if m_ != n_), min(len(x), len(y)))
+
+        def length_off(u, p):
+            want = lengths.get(html.unescape(u)) or 0
+            info = ffprobe_json(p) if want else None
+            return abs(float(((info or {}).get("format") or {}).get("duration") or 0) - want) if info else None
+        found, unsure = {}, 0
+        for k, n in names.items():
+            us = [u for u in missing if key(missing[u]) == k]
+            if n == 1 and len(cands[k]) == 1:
+                found[us[0]] = cands[k][0]
+                continue
+            # the same name on several cards (C0001): the length has to fit, then the folders decide,
+            # and one file is never used for two clips
+            pairs = []
+            for u in us:
+                for p in cands[k]:
+                    off = length_off(u, p)
+                    if off is None or off < 0.5:
+                        pairs.append((alike(missing[u], p), off is not None, u, p))
+            pairs.sort(key=lambda t: (-t[0], not t[1]))
+            taken = set()
+            for score, known, u, p in pairs:
+                if u in found or p in taken:
+                    continue
+                rivals = [q for q in pairs if q[2] == u and q[3] != p and q[3] not in taken and q[0] == score]
+                if rivals or (score == 0 and not known):
+                    continue                         # can't tell which one it is: better offline than wrong
+                found[u] = p
+                taken.add(p)
+            unsure += sum(1 for u in us if u not in found and cands[k])
+        for u, p in found.items():
+            text = text.replace('src="%s"' % u, 'src="%s"' % html.escape(
+                path_to_url(p, []).replace("file://localhost", "file://")))
         if found:
             notes.append("Found %d media files in new places and linked them" % len(found))
+        if unsure:
+            notes.append("%d of the missing files share a name with others and Kickoff couldn't tell which is which" % unsure)
         if len(found) < len(missing):
             notes.append("%d media files aren't on this Mac, so they're offline" % (len(missing) - len(found)))
     with open(out, "w", encoding="utf-8") as fh:
@@ -7166,8 +7214,14 @@ def main(argv=None):
                                                        args.name or os.path.basename(args.clips.rstrip("/\\"))))
     # Other projects (setup) never uses a song: it always builds the whole project fresh (it only reads
     # each clip once, so that's quick), never "adding" to an earlier music video run's song (Jake, 2026-11-16)
+    before = args.clips, args.out, args.xml_out
     state, restrict = (None, None) if args.rebuild or args.mode in ("narrative", "setup") \
         else load_state(args, out_given)
+    why = new_start(args, state) if state else ""
+    if why:
+        log("%s, so this builds the whole project new instead of adding to the last one" % why)
+        state = restrict = None
+        args.clips, args.out, args.xml_out = before
     mark_exports(args.out, args.clips)
     project_name = args.name or (state or {}).get("project") or os.path.basename(args.clips.rstrip("/\\")) or "Sync"
 
@@ -8569,6 +8623,34 @@ def load_state(args, out_given):
                 "it" if len(restrict) == 1 else "them"))
             return st, restrict
     return None, None
+
+
+def new_start(args, state):
+    """Why a run on a folder that was set up before isn't adding cards to it ("" when it is): Music
+    video on a project set up without a song, or a different song than it was synced to (a new mix)."""
+    if args.mode != "music":
+        return ""
+    if state.get("mode") == "setup":
+        return "This folder was only set up before, never synced to a song"
+    old, new = state.get("master"), args.master
+    if not new or not old:
+        return ""
+    old = local_path(old if os.path.isabs(old) else os.path.join(args.clips, old))
+    new = os.path.abspath(new)
+    if os.path.exists(old):
+        if os.path.samefile(old, new) or same_bytes(old, new):
+            return ""
+    elif os.path.basename(old) == os.path.basename(new):    # the song was moved: carry on with it there
+        state["master"] = mac_path(new)
+        return ""
+    return "The song is %s now, not %s" % (os.path.basename(new), os.path.basename(old))
+
+
+def same_bytes(a, b):
+    try:
+        return filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
 
 
 def save_state(args, name, clips, labels, seq_fps, preroll, audio_files, prev=None, cards=None, adds=0):

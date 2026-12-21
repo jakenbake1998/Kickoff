@@ -72,6 +72,28 @@ say(tc.findtext("string") == "01:00:00;00" and tc.findtext("displayformat") == "
 say(cut(os.path.join(TMP, "df.xml"))["P"] == [(0, 300, 0)], "a clip with no start plays from its media's first frame")
 for f, lab in ((1799, "00:00:59;29"), (1800, "00:01:00;02"), (17981, "00:09:59;29"), (17982, "00:10:00;00"), (0, "00:00:00;00")):
     say(m.drop_label(f, 30000 / 1001) == lab, "drop label %d %s" % (f, m.drop_label(f, 30000 / 1001)))
+# relinking: C0001 on two cards goes to the right card, never one file for two clips
+import re, subprocess
+B = os.path.join(TMP, "relink")
+for p, d in (("New/Day1/C0001.mp4", 2), ("New/Day2/C0001.mp4", 4), ("New/x/R&B #1.mp4", 2), ("New/p/Same.mp4", 2), ("New/q/Same.mp4", 2)):
+    os.makedirs(os.path.dirname(os.path.join(B, p)), exist_ok=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x64:r=24:d=%d" % d, os.path.join(B, p)], check=True)
+
+
+def relink(rows):
+    with open(os.path.join(B, "e.fcpxml"), "w") as fh:
+        fh.write('<fcpxml version="1.13"><resources>' + "".join(
+            '<asset id="r%d" duration="%ds"><media-rep src="file:///Volumes/Old/%s"/></asset>' % (i, d, p)
+            for i, (p, d) in enumerate(rows)) + "</resources></fcpxml>")
+    m.fcpxml_prep(os.path.join(B, "e.fcpxml"), os.path.join(B, "o.fcpxml"))
+    return [m.url_to_path(m.html.unescape(x)).split("relink/")[-1] for x in re.findall('src="([^"]+)"', open(os.path.join(B, "o.fcpxml")).read())]
+
+
+got = relink([("Day1/C0001.mov", 2), ("Day2/C0001.mov", 4), ("x/R&amp;B%20%231.mov", 2), ("z/Same.mov", 2)])
+say(got == ["New/Day1/C0001.mp4", "New/Day2/C0001.mp4", "New/x/R&B #1.mp4", "/Volumes/Old/z/Same.mov"], "relinked by name, folder and length: %s" % got)
+got = relink([("Day1/C0001.mov", 2), ("Day3/C0001.mov", 9)])
+say(got == ["New/Day1/C0001.mp4", "/Volumes/Old/Day3/C0001.mov"], "a card that isn't there stays offline: %s" % got)
+
 for p in sys.argv[1:]:
     there_and_back(p)
 print("%d failures" % bad)

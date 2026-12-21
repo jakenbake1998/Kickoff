@@ -458,6 +458,8 @@ button:disabled{opacity:.45;cursor:default;filter:none}
 /* one screen, no page scroll: long lists scroll inside their own box instead */
 #jobs{max-height:40vh;overflow-y:auto;padding-right:2px}
 #vRun{min-height:0}
+#vRun:has(>#btnsStart[hidden]){min-height:min-content}   /* running or done: the page scrolls, the footer stays under the buttons */
+.foot{flex:none}
 #vRun>*{flex:none}
 #vRun>#hints{flex:0 1 auto;min-height:0;overflow-y:auto}
 /* spare height is shared above the content and above the buttons, so a short screen sits mid-window */
