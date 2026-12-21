@@ -61,9 +61,9 @@ PAIR_DT = (2, 63)          # frames between anchor and target
 PAIR_DF = 63               # max bin distance anchor -> target
 
 MEDIA_EXT = {".mov", ".mp4", ".mxf", ".m4v", ".mts", ".m2ts", ".avi", ".mkv",
-             ".r3d", ".braw", ".insv", ".360", ".wmv", ".webm"}
+             ".r3d", ".braw", ".crm", ".rmf", ".nev", ".m2t", ".insv", ".360", ".wmv", ".webm"}
 AUDIO_EXT = {".wav", ".aif", ".aiff", ".bwf", ".mp3", ".m4a", ".flac", ".aac", ".caf"}
-UNREADABLE_EXT = {".r3d"}   # ffmpeg cannot open RED files (BRAW opens: its sound and timecode read fine)
+UNREADABLE_EXT = {".r3d"}   # ffmpeg cannot open RED files (BRAW and Canon's CRM open: sound and timecode read fine)
 # RED: kickoff_r3d (built on the Mac against RED's free R3D SDK) writes a clip's sound to a WAV and prints
 # its frame rate, size, length and timecode as one JSON line
 R3D_HELPER = os.environ.get("KICKOFF_R3D") or os.path.expanduser("~/Library/Application Support/Kickoff/kickoff_r3d")
@@ -479,8 +479,67 @@ BRANDS = [("gopro", "GoPro"), ("dji", "DJI"), ("arri", "ARRI"), ("alexa", "ARRI"
           ("panasonic", "Panasonic"), ("blackmagic", "Blackmagic"),
           ("fujifilm", "Fujifilm"), ("nikon", "Nikon"),
           ("insta360", "Insta360"), ("z cam", "Z CAM")]
+# The brand a camera stamps in the QuickTime/MP4 header when its files name no camera (Canon and Nikon
+# DSLRs, Lumix). "crx " is Cinema RAW Light.
+FTYP_BRANDS = [("caep", "Canon"), ("crx", "Canon"), ("pana", "Panasonic"), ("niko", "Nikon")]
+# a maker, not a camera: two of these can be two different cameras, and a folder's name says more
+MAKER_ONLY = {"Canon", "Panasonic", "Panasonic P2", "Nikon", "Sony"}
 # no "apple": every ProRes/QuickTime file mentions Apple (codec, handler), whatever shot it. iPhones
 # name themselves in com.apple.quicktime.model, which is read first.
+
+
+def p2_audio(path):
+    """The sound of a Panasonic P2 clip: CONTENTS/VIDEO/0007Z8.MXF holds only the picture, and each
+    channel is a file of its own, CONTENTS/AUDIO/0007Z800.MXF, 0007Z801.MXF... (or beside it, when a
+    card was copied flat). [] for any other clip."""
+    folder, name = os.path.split(os.path.abspath(path))
+    stem, ext = os.path.splitext(name)
+    if ext.lower() != ".mxf" or not re.match(r"^[0-9A-Za-z]{6}$", stem):
+        return []
+    dirs = [folder]
+    if os.path.basename(folder).upper() == "VIDEO":
+        up = os.path.dirname(folder)
+        try:
+            dirs = [os.path.join(up, d) for d in os.listdir(up) if d.upper() == "AUDIO"] + dirs
+        except OSError:
+            pass
+    want = re.compile(r"^%s\d\d\.mxf$" % re.escape(stem), re.I)
+    for d in dirs:
+        try:
+            got = sorted(f for f in os.listdir(d) if want.match(f))
+        except OSError:
+            continue
+        if got:
+            return [os.path.join(d, f) for f in got]
+    return []
+
+
+def p2_skip(root, dirs):
+    """Folders of a P2 card that hold no clips of their own: the sound files (read with their picture,
+    p2_audio), voice memos, thumbnails and proxies."""
+    have = {d.upper() for d in dirs}
+    if "VIDEO" in have and have & {"AUDIO", "CLIP"} and \
+            (os.path.basename(os.path.abspath(root)).upper() == "CONTENTS" or {"CLIP", "ICON"} & have):
+        return {d for d in dirs if d.upper() in ("AUDIO", "VOICE", "ICON", "PROXY")}
+    return set()
+
+
+def p2_sidecar(path):
+    """Make, model and serial number from a P2 clip's CONTENTS/CLIP/0007Z8.XML."""
+    folder, name = os.path.split(os.path.abspath(path))
+    if os.path.basename(folder).upper() not in ("VIDEO", "AVCLIP"):
+        return {}
+    up, stem = os.path.dirname(folder), os.path.splitext(name)[0]
+    for cand in (os.path.join(up, d, stem + e) for d in ("CLIP", "Clip", "clip") for e in (".XML", ".xml")):
+        try:
+            root = ET.parse(cand).getroot()
+        except (OSError, ET.ParseError):
+            continue
+        dev = next((e for e in root.iter() if e.tag.split("}")[-1] == "Device"), None)
+        got = {e.tag.split("}")[-1].rstrip("."): (e.text or "").strip() for e in (dev if dev is not None else [])}
+        return {k: v for k, v in (("make", got.get("Manufacturer")), ("model", got.get("ModelName")),
+                                  ("serial", got.get("SerialNo"))) if v}
+    return {}
 
 
 def sony_sidecar(path):
@@ -567,8 +626,12 @@ def probe(clip: Clip):
 
     v = next((s for s in streams if s.get("codec_type") == "video"
               and not (s.get("disposition") or {}).get("attached_pic")), None)
-    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    clip.audio_layout = [int(s.get("channels") or 1) for s in streams if s.get("codec_type") == "audio"]
+    auds = [s for s in streams if s.get("codec_type") == "audio"]
+    if v is not None and not auds:                 # Panasonic P2: the sound is in files of its own
+        auds = [s for f in p2_audio(clip.path) for s in ((ffprobe_json(f) or {}).get("streams") or [])
+                if s.get("codec_type") == "audio"][:MAX_CHANNELS]
+    a = auds[0] if auds else None
+    clip.audio_layout = [int(s.get("channels") or 1) for s in auds]
     if v is None and a is None:
         clip.readable = False
         clip.probe_error = "no video or audio streams"
@@ -577,7 +640,12 @@ def probe(clip: Clip):
     if v is not None:
         clip.fps = snap_fps(parse_rate(v.get("avg_frame_rate")) or parse_rate(v.get("r_frame_rate")))
         rf = snap_fps(parse_rate(v.get("r_frame_rate")))
-        if rf and (not clip.fps or abs(rf - clip.fps) > 0.5) and rf < 1000:
+        # interlaced (AVCHD 50i / 60i): ffmpeg's r_frame_rate counts fields, so a Canon C100's or a GH2's
+        # 29.97 / 25 reads 59.94 / 50, which made it slow motion. The average is the frame rate
+        # (except a P2 AVC-LongG MXF, whose average reads half of it: 14.985 for 29.97).
+        fields = v.get("field_order") in ("tt", "bb", "tb", "bt") and rf and clip.fps and \
+            abs(rf - 2 * clip.fps) < 0.05 and clip.fps > 23
+        if rf and not fields and (not clip.fps or abs(rf - clip.fps) > 0.5) and rf < 1000:
             clip.fps = rf
         clip.width = int(v.get("width") or 0)
         clip.height = int(v.get("height") or 0)
@@ -611,11 +679,13 @@ def probe(clip: Clip):
 
     # camera identity from container metadata (manufacturer agnostic)
     model_keys = ["com.apple.quicktime.model", "model", "com.android.model", "product_name",
-                  "camera_model", "com.arri.camera.cameramodel", "com.red.camera.model"]
+                  "camera_model", "com.panasonic.professionalplugin.p2.clipmetadata.device.modelname",
+                  "com.arri.camera.cameramodel", "com.red.camera.model"]
     make_keys = ["com.apple.quicktime.make", "make", "company_name", "manufacturer",
-                 "com.android.manufacturer"]
+                 "com.android.manufacturer", "com.panasonic.professionalplugin.p2.clipmetadata.device.manufacturer"]
     serial_keys = ["com.arri.camera.cameraserialnumber", "camera_serial_number", "serial_number",
-                   "com.apple.quicktime.camera.identifier", "cameraserialnumber"]
+                   "com.apple.quicktime.camera.identifier", "cameraserialnumber",
+                   "com.panasonic.professionalplugin.p2.clipmetadata.device.serialno"]
     for k in model_keys:
         if tags.get(k):
             clip.model = tags[k].strip()
@@ -639,8 +709,13 @@ def probe(clip: Clip):
                 if brand == "GoPro" and tags.get("firmware"):
                     clip.model = "GoPro " + tags["firmware"].split(".")[0]
                 break
+    if not clip.model:
+        brands = (str(tags.get("major_brand", "")) + " " + str(tags.get("compatible_brands", ""))).lower()
+        clip.model = next((brand for needle, brand in FTYP_BRANDS if needle in brands), "")
+    if clip.make.lower() == "sony" and clip.model in ("Mem", "Opt"):    # what it recorded to, not a camera
+        clip.model = "Sony"
 
-    side = sony_sidecar(clip.path)
+    side = sony_sidecar(clip.path) or p2_sidecar(clip.path)
     if side:
         clip.make = side.get("make") or clip.make
         clip.model = side.get("model") or clip.model
@@ -662,7 +737,9 @@ def find_audio(folder, skip_dirs=()):
     skip = {os.path.abspath(d) for d in skip_dirs}
     out = []
     for root, dirs, files in os.walk(folder):
-        dirs[:] = sorted(d for d in dirs if not skip_dir(d) and os.path.abspath(os.path.join(root, d)) not in skip)
+        p2 = p2_skip(root, dirs)
+        dirs[:] = sorted(d for d in dirs if not skip_dir(d) and d not in p2
+                         and os.path.abspath(os.path.join(root, d)) not in skip)
         out += [os.path.join(root, f) for f in sorted(files)
                 if not f.startswith(".") and os.path.splitext(f)[1].lower() in AUDIO_EXT]
     return out
@@ -845,7 +922,9 @@ def find_clips(clips_dir, master_path, skip_dirs=()):
     # dropped a camera folder itself, or clips inside one: the camera is the folder it's in
     here_cam = next((d for d in reversed(os.path.abspath(clips_dir).split(os.sep)) if CAM_FOLDER.match(d)), "")
     for root, dirs, files in os.walk(clips_dir):
-        dirs[:] = sorted(d for d in dirs if not skip_dir(d) and os.path.abspath(os.path.join(root, d)) not in skip)
+        p2 = p2_skip(root, dirs)
+        dirs[:] = sorted(d for d in dirs if not skip_dir(d) and d not in p2
+                         and os.path.abspath(os.path.join(root, d)) not in skip)
         for f in sorted(files):
             if f.startswith("."):
                 continue
@@ -855,6 +934,8 @@ def find_clips(clips_dir, master_path, skip_dirs=()):
             if sp and sp.group(2) != "001" and any(R3D_SPAN.match(g) and R3D_SPAN.match(g).group(1) == sp.group(1)
                                                   and R3D_SPAN.match(g).group(2) == "001" for g in files):
                 continue
+            if re.match(r"^[0-9A-Z]{6}\d\d\.mxf$", f, re.I) and any(g.lower() == f[:6].lower() + ".mxf" for g in files):
+                continue                    # a P2 card copied flat: this is that clip's sound (p2_audio)
             p = os.path.join(root, f)
             if os.path.abspath(p) == master_abs:
                 continue
@@ -883,7 +964,7 @@ def find_clips(clips_dir, master_path, skip_dirs=()):
 CONTAINER_DIR = re.compile(r"(?i)\b(footage|raw|rushes|media|cameras|cams|shoot|day[ _-]*\d+)\b")
 # what a camera card holds inside: never a camera's name
 CARD_DIR = re.compile(r"(?i)^(private|dcim|m4root|xdroot|avchd|clip|clips\d*|contents|bpav|stream|"
-                      r"sony|\d{3}[a-z_]+|card[ _-]*\d*|reel[ _-]*\d*|roll[ _-]*\d*|[a-z]\d{3}([ _].*)?)$")
+                      r"sony|\d{3}[a-z_]+|video|avclip|[a-z]{2}\d{4}|card[ _-]*\d*|reel[ _-]*\d*|roll[ _-]*\d*|[a-z]\d{3}([ _].*)?)$")
 
 
 def camera_folder(parts, kids, loose):
@@ -925,6 +1006,7 @@ def drop_copies(clips):
 # ---------------------------------------------------------------- audio + fingerprints
 
 def load_audio(path, stream="a:0"):
+    path = (p2_audio(path) or [path])[0]
     r = run(["ffmpeg", "-v", "error", "-nostdin", "-i", path, "-map", "0:" + stream,
              "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-acodec", "pcm_s16le", "-"])
     if r.returncode == 0 and r.stdout:
@@ -1028,7 +1110,8 @@ def _decode_channels(path, layout, limit=None):
         if total >= MAX_CHANNELS:
             break
     raws = None
-    if need > 1:
+    split = p2_audio(path)          # P2: one file per channel, each read as if it were a stream
+    if need > 1 and not split:
         with tempfile.TemporaryDirectory(prefix="kickoff-") as tmp:
             outs = [os.path.join(tmp, "a%d.f32" % i) for i in range(need)]
             cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", path]
@@ -1044,8 +1127,11 @@ def _decode_channels(path, layout, limit=None):
                 break
             x = raws[i]
         else:
-            r = run(["ffmpeg", "-v", "error", "-nostdin", "-i", path] + (["-t", str(limit)] if limit else [])
-                    + ["-map", "0:a:%d" % i, "-vn",
+            if split and i >= len(split):
+                break
+            r = run(["ffmpeg", "-v", "error", "-nostdin", "-i", split[i] if split else path]
+                    + (["-t", str(limit)] if limit else [])
+                    + ["-map", "0:a:0" if split else "0:a:%d" % i, "-vn",
                      "-ar", str(SR), "-f", "f32le", "-acodec", "pcm_f32le", "-"])
             if r.returncode != 0:
                 if out:
@@ -2854,7 +2940,7 @@ def assign_cameras(clips, group_by, prior=None, prior_folders=None):
     # a clip with no letter whose camera model is only ever seen under one letter is that camera
     by_model = collections.defaultdict(set)
     for c in clips:
-        if c.model and c.camera_key.startswith("Camera letter "):
+        if c.model and c.model not in MAKER_ONLY and c.camera_key.startswith("Camera letter "):
             by_model[c.model].add(c.camera_key)
     for c in clips:
         if group_by == "auto" and c.model and not c.camera_key.startswith("Camera ") \
@@ -3457,7 +3543,7 @@ def cam_bin_name(letter, cl):
     # no model in the files, but the camera is one plain folder ("A7S III", "FREMONT"): its name
     tops = {c.top_folder for c in cl}
     top = next(iter(tops)) if len(tops) == 1 else ""
-    if not short and top and not (CONTAINER_DIR.search(top) or CARD_DIR.match(top) or FOLDER_LETTER.match(top.strip())):
+    if (not short or short in MAKER_ONLY) and top and not (CONTAINER_DIR.search(top) or CARD_DIR.match(top) or FOLDER_LETTER.match(top.strip())):
         return "%s Cam (%s)" % (letter, top)
     return "%s Cam (%s)" % (letter, short) if short else "%s Cam" % letter
 
@@ -5445,7 +5531,9 @@ def media_facts(path):
                                  capture_output=True, text=True, timeout=30).stdout
             st = json.loads(out or "{}").get("streams", [])
             v = next((s for s in st if s.get("codec_type") == "video" and s.get("width")), None)
-            a = [s for s in st if s.get("codec_type") == "audio"]
+            a = [s for s in st if s.get("codec_type") == "audio"] or \
+                [s for f in (p2_audio(path) if v else []) for s in ((ffprobe_json(f) or {}).get("streams") or [])
+                 if s.get("codec_type") == "audio"]
             facts = {"w": int(v["width"]) if v else 0, "h": int(v["height"]) if v else 0,
                      "ch": sum(int(s.get("channels") or 1) for s in a), "sr": int(a[0].get("sample_rate") or 48000) if a else 48000}
         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -6755,7 +6843,10 @@ def make_proxy(src, out, res="720"):
     v = next((s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")), None)
     if v is None:
         return "the clip has no picture"
-    auds = [s for s in streams if s.get("codec_type") == "audio"]
+    auds = [dict(s, input=0) for s in streams if s.get("codec_type") == "audio"]
+    split = [] if auds else p2_audio(src)                  # Panasonic P2: one sound file per channel
+    for n, f in enumerate(split, 1):
+        auds += [dict(s, input=n) for s in ((ffprobe_json(f) or {}).get("streams") or []) if s.get("codec_type") == "audio"]
     tc = ((info.get("format") or {}).get("tags") or {}).get("timecode") or next(
         (s["tags"]["timecode"] for s in streams if (s.get("tags") or {}).get("timecode")), "")
     if _PRORES_HW is None:
@@ -6765,7 +6856,10 @@ def make_proxy(src, out, res="720"):
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y"]
     if _PRORES_HW:
         cmd += ["-hwaccel", "videotoolbox"]
-    cmd += ["-i", src, "-map", "0:%d" % v["index"]]
+    cmd += ["-i", src]
+    for f in split:
+        cmd += ["-i", f]
+    cmd += ["-map", "0:%d" % v["index"]]
     # audio: a stream with a real layout (stereo, 5.1) is kept as it is; a stream whose channels
     # have no layout (Sony, ARRI, RED: separate mono channels) becomes one mono track per channel,
     # which is how Premiere reads the clip itself
@@ -6775,10 +6869,11 @@ def make_proxy(src, out, res="720"):
         lay = a.get("channel_layout") or ""
         if ch > 1 and (not lay or lay.startswith("unknown") or re.match(r"^\d+ channels?$", lay)):
             for k in range(ch):
-                graph.append("[0:%d]pan=mono|c0=c%d[m%d_%d]" % (a["index"], k, a["index"], k))
-                outs.append(("[m%d_%d]" % (a["index"], k), a))
+                lab = "[m%d_%d_%d]" % (a["input"], a["index"], k)
+                graph.append("[%d:%d]pan=mono|c0=c%d%s" % (a["input"], a["index"], k, lab))
+                outs.append((lab, a))
         else:
-            outs.append(("0:%d" % a["index"], a))
+            outs.append(("%d:%d" % (a["input"], a["index"]), a))
     if graph:
         cmd += ["-filter_complex", ";".join(graph)]
     for lab, _ in outs:
@@ -7521,9 +7616,9 @@ def wav_date(path):
 
 
 def clip_day(c):
-    """The day a camera clip was shot: the yymmdd in a Sony / ARRI / RED style name
-    (A004C001_260623HM), else its creation time in this Mac's time zone; None when neither."""
-    m = re.match(r"^[A-Z]\d{3}[A-Z]\d{3}_(\d{2})(\d{2})(\d{2})[0-9A-Z]{2}(?:[_.]|$)", os.path.basename(c.path))
+    """The day a camera clip was shot: the yymmdd in a Sony / ARRI / RED / Canon style name
+    (A004C001_260623HM, A006C183_240329YW_CANON, a Panasonic's or Mini LF's A001C010_260821_RQ2K), else its creation time in this Mac's time zone; None when neither."""
+    m = re.match(r"^[A-Z]\d{3}[A-Z]\d{3}_(\d{2})(\d{2})(\d{2})(?:[0-9A-Z]{2}|_[0-9A-Z]{4})(?:[_.]|$)", os.path.basename(c.path))
     if m:
         return "20%s-%s-%s" % m.groups()
     t = getattr(c, "created", "") or getattr(c, "modified", "") or ""
