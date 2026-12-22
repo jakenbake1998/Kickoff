@@ -35,6 +35,9 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 .why.badtext{color:var(--bad)}
 .grow{flex:1;min-width:0}
 .px{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pbar{height:6px;background:var(--panel);border-radius:3px;overflow:hidden;margin:5px 0 4px}
+.pbar i{display:block;height:100%;background:var(--accent);border-radius:3px;transition:width .8s linear}
+.now{margin:0 0 6px} .now:empty{display:none} .now .row{border-bottom:0}
 .show{flex:none;font-size:11px;padding:3px 8px;align-self:center}
 button.make{border-color:var(--accent);color:var(--accent)}
 button:disabled{opacity:.5;cursor:default}
@@ -96,6 +99,7 @@ button.big:hover{color:#17191d;filter:brightness(1.08)}
     <div class="hero"><span class="count" id="count">0</span><span class="label" id="label">proxies attached</span></div>
     <div class="bar"><div class="fill" id="fill"></div></div>
     <div class="chips" id="chips"></div>
+    <div class="now" id="now"></div>
     <button id="showList" class="link">Show every clip</button>
     <div class="list" id="list" style="display:none"></div>
   </div>
@@ -294,22 +298,48 @@ async function tick() {
   } finally { busy = false; }
 }
 
+// how far a proxy being made is: the engine keeps a small hidden file beside it, on the Mac or the Razer
+var live = [], waiting = 0;
+function progressOf(out) {
+  try { return JSON.parse(fs.readFileSync(path.join(path.dirname(out), "." + path.basename(out) + ".progress"), "utf8")); } catch (e) { return null; }
+}
+function mmss(s) {
+  s = Math.max(0, Math.round(s));
+  var h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = ("0" + s % 60).slice(-2);
+  return h ? h + ":" + ("0" + m).slice(-2) + ":" + x : m + ":" + x;
+}
+function showProgress() {
+  live.forEach(function (r, i) {
+    var p = progressOf(r.out) || r.prog;             // gone for a moment while it's written, or just finished
+    if (!p) return;
+    r.prog = p;
+    var left = p.done > 0.01 ? p.elapsed * (1 - p.done) / p.done : null;
+    $("pb" + i).style.width = (100 * p.done).toFixed(1) + "%";
+    var t = Math.floor(100 * p.done) + "% \u00b7 " + mmss(p.elapsed) + " elapsed" + (left === null ? "" : " \u00b7 " + mmss(left) + " left");
+    // the ones still waiting, at this one's pace
+    if (left !== null && waiting && r.dur) t += " \u00b7 " + mmss(left + waiting * p.elapsed / (p.done * r.dur)) + " for all of them";
+    $("pt" + i).textContent = t;
+  });
+}
 var missing = [];
 function render(all, byClip, offline) {
-  var rows = [], n = { on: 0, run: 0, wait: 0, bad: 0, none: 0 };
+  var rows = [], n = { on: 0, run: 0, queue: 0, bad: 0, none: 0 };
   missing = [];
   all.forEach(function (c) {
-    var clip = c[0], px = c[1], j = byClip[clip], st, why, file = "";
+    var clip = c[0], px = c[1], j = byClip[clip], st, why, file = "", prog = null;
     if (px) { st = "on"; why = "attached" + (j && j.warn && j.proxy === px ? " (relinking by hand won't work: " + j.warn + ")" : ""); file = px === "?" ? "" : px; }
     else if (j && j.problem) { st = "bad"; why = j.problem; file = j.proxy || ""; }
     else if (j && j.verified) { st = "bad"; why = "Premiere wouldn't take this proxy"; file = j.proxy || ""; }
-    else if (j && j.where === "mac") { st = "run"; why = "rendering on this Mac"; }
-    else if (j && j.where === "rzw") { st = "run"; why = "rendering on the Razer"; }
+    else if (j && (j.where === "mac" || j.where === "rzw")) {
+      prog = progressOf(j.proxy);
+      st = prog ? "run" : "queue";
+      why = (prog ? "rendering on " : "waiting its turn on ") + (j.where === "mac" ? "this Mac" : "the Razer");
+    }
     else if (j && j.id && !j.local) { st = "run"; why = j.razer === "running" ? "rendering on the Razer" + (j.stage ? " " + j.stage : "") : "waiting on the Razer"; }
     else { st = "none"; why = "no proxy"; }
     if (st === "bad" || st === "none") missing.push({ clip: clip, bad: st === "bad" && file && fs.existsSync(file) && ownProxy(file, clip) ? file : "" });
     n[st]++;
-    rows.push({ st: st, why: why, name: path.basename(clip), file: file });
+    rows.push({ st: st, why: why, name: path.basename(clip), file: file, out: st === "run" && j && j.where ? j.proxy : "", dur: j ? j.dur || 0 : 0 });
   });
   var total = rows.length;
   var noSeq = scope === "seq" && seqInfo && seqInfo.err;
@@ -323,18 +353,25 @@ function render(all, byClip, offline) {
     (n.on === total && total ? ", all done" : "");
   $("fill").style.width = total ? (100 * n.on / total) + "%" : "0";
   $("fill").className = "fill" + (total && n.on === total ? " done" : "");
-  var chips = [["run", n.run, "rendering"], ["bad", n.bad, "refused"], ["wait", n.none, "no proxy"]];
+  var chips = [["run", n.run, "rendering"], ["wait", n.queue, "waiting"], ["bad", n.bad, "refused"], ["wait", n.none, "no proxy"]];
   $("chips").innerHTML = chips.filter(function (c) { return c[1]; }).map(function (c) {
     return '<span class="chip"><span class="dot ' + c[0] + '"></span>' + c[1] + " " + c[2] + "</span>";
   }).join("");
   $("make").style.display = missing.length ? "" : "none";
   if (!missing.length) $("choose").style.display = "none";     // nothing left to make: drop an open question
   $("make").textContent = "Create missing proxies (" + missing.length + ")";
-  var order = { bad: 0, none: 1, run: 2, on: 3 };
+  live = rows.filter(function (r) { return r.out; });
+  waiting = rows.filter(function (r) { return r.st === "queue"; }).reduce(function (s, r) { return s + r.dur; }, 0);
+  $("now").innerHTML = live.map(function (r, i) {
+    return '<div class="row"><span class="dot run"></span><div class="grow"><div class="name">' + esc(r.name) +
+      '</div><div class="pbar"><i id="pb' + i + '"></i></div><div class="why" id="pt' + i + '">' + esc(r.why) + "</div></div></div>";
+  }).join("");
+  showProgress();
+  var order = { bad: 0, none: 1, run: 2, queue: 3, on: 4 };
   rows.sort(function (a, b) { return order[a.st] - order[b.st] || a.name.localeCompare(b.name); });
   $("list").innerHTML = rows.map(function (r) {
     var where = r.file ? '<div class="px">' + esc(path.basename(r.file)) + "  in  " + esc(path.dirname(r.file)) + "</div>" : "";
-    return '<div class="row"><span class="dot ' + (r.st === "none" ? "wait" : r.st) + '"></span><div class="grow"><div class="name">' + esc(r.name) +
+    return '<div class="row"><span class="dot ' + (r.st === "none" || r.st === "queue" ? "wait" : r.st) + '"></span><div class="grow"><div class="name">' + esc(r.name) +
       '</div><div class="why' + (r.st === "bad" ? " badtext" : "") + '">' + esc(r.why) + "</div>" + where + "</div>" +
       (r.file ? '<button class="show" data-path="' + esc(r.file) + '">Show in Finder</button>' : "") + "</div>";
   }).join("");
@@ -1003,5 +1040,9 @@ document.addEventListener("drop", function (e) { e.preventDefault(); });
 loadApp();
 tick();
 setInterval(tick, 10000);
+setInterval(function () {                       // the bars move every second; a finished one attaches right away
+  if (!live.length) return;
+  if (live.some(function (r) { return !progressOf(r.out) && fs.existsSync(r.out); })) { live = []; tick(); } else showProgress();
+}, 1000);
 </script>
 </body></html>

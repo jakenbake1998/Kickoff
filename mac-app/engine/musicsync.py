@@ -44,7 +44,7 @@ from typing import Optional
 import numpy as np
 from scipy import ndimage, signal
 
-VERSION = "0.5.80"
+VERSION = "0.5.81"
 
 # ---------------------------------------------------------------- constants
 
@@ -6842,6 +6842,45 @@ def ffprobe_json(path):
         return None
 
 
+def progress_file(out):
+    """Where a proxy being made says how far it is, for the Kickoff panel: a hidden file beside it."""
+    return os.path.join(os.path.dirname(out), "." + os.path.basename(out) + ".progress")
+
+
+def run_with_progress(cmd, out, total):
+    """Run an ffmpeg command, writing {"done": 0..1, "elapsed": seconds} to progress_file(out) about
+    once a second. Returns (exit code, stderr text)."""
+    pf, t0, last = progress_file(out), time.time(), 0.0
+
+    def tell(done):
+        try:
+            with open(pf + ".tmp", "w") as fh:
+                json.dump({"done": round(done, 4), "elapsed": round(time.time() - t0, 1)}, fh)
+            os.replace(pf + ".tmp", pf)
+        except OSError:
+            pass
+    tell(0.0)
+    with tempfile.TemporaryFile() as err, DRIVE_READS:
+        p = subprocess.Popen(cmd[:1] + ["-progress", "pipe:1", "-nostats"] + cmd[1:], stdout=subprocess.PIPE, stderr=err)
+        try:
+            for line in p.stdout:
+                m = re.match(rb"out_time_us=(\d+)", line)
+                if m and total and time.time() - last >= 1.0:
+                    last = time.time()
+                    tell(min(1.0, int(m.group(1)) / 1e6 / total))
+            p.wait()
+        finally:
+            if p.poll() is None:
+                p.kill()
+            for x in (pf, pf + ".tmp"):
+                try:
+                    os.remove(x)
+                except OSError:
+                    pass
+        err.seek(0)
+        return p.returncode, err.read().decode("utf-8", "replace")
+
+
 def make_proxy(src, out, res="720"):
     """One ProRes Proxy for src at out (720 or 1080 lines high, the clip's own aspect), with the
     clip's timecode and its audio exactly as the camera recorded it: the same streams with the same
@@ -6899,13 +6938,13 @@ def make_proxy(src, out, res="720"):
     cmd += ["-map_metadata", "-1", "-movflags", "+write_colr"]
     os.makedirs(os.path.dirname(out), exist_ok=True)
     tmp = out[:-4] + ".kickoff-part.mov"
-    r = run(cmd + [tmp])
-    if r.returncode != 0 or not os.path.exists(tmp):
+    code, errs = run_with_progress(cmd + [tmp], out, float((info.get("format") or {}).get("duration") or 0))
+    if code != 0 or not os.path.exists(tmp):
         try:
             os.remove(tmp)
         except OSError:
             pass
-        err = r.stderr.decode("utf-8", "replace").strip().splitlines()
+        err = errs.strip().splitlines()
         return "ffmpeg stopped: %s" % (err[-1] if err else "no reason given")
     os.replace(tmp, out)
     return ""

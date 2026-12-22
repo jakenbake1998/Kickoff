@@ -42,7 +42,11 @@ async function run(k) {
   const pl = await k.plan(k.missing.slice(), {}, "mac"), j = pl.jobs[0];
   j.replaces = P1;                                    // a job queued by an older panel
   put([Object.assign({}, j, { pid: process.pid })]); await k.tick();
-  say(!job().problem && k.missing.length === 0 && /1 rendering/.test(k.chips()), "being made: shows rendering, not refused (" + k.chips() + ")");
+  say(!job().problem && k.missing.length === 0 && /1 waiting/.test(k.chips()), "queued: shows waiting, not refused (" + k.chips() + ")");
+  const pf = path.join(path.dirname(j.proxy), "." + path.basename(j.proxy) + ".progress");
+  fs.mkdirSync(path.dirname(pf), { recursive: true }); fs.writeFileSync(pf, JSON.stringify({ done: 0.25, elapsed: 65 })); await k.tick();
+  say(/1 rendering/.test(k.chips()) && el("pt0").textContent === "25% \u00b7 1:05 elapsed \u00b7 3:15 left", "being made: " + el("pt0").textContent);
+  fs.unlinkSync(pf);
   const dead = cp.spawnSync("true").pid;
   put([Object.assign({}, j, { pid: dead })]); await k.tick();
   say(/stopped/.test(job().problem) && k.missing.length === 1 && !k.missing[0].bad, "its maker died: can be created again (" + job().problem + ")");
