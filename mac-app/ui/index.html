@@ -458,6 +458,8 @@ button:disabled{opacity:.45;cursor:default;filter:none}
 /* one screen, no page scroll: long lists scroll inside their own box instead */
 #jobs{max-height:40vh;overflow-y:auto;padding-right:2px}
 #vRun{min-height:0}
+#vRun:has(>#btnsStart[hidden]){min-height:min-content}   /* running or done: the page scrolls, the footer stays under the buttons */
+.foot{flex:none}
 #vRun>*{flex:none}
 #vRun>#hints{flex:0 1 auto;min-height:0;overflow-y:auto}
 /* spare height is shared above the content and above the buttons, so a short screen sits mid-window */
@@ -2475,6 +2477,9 @@ button:disabled{opacity:.45;cursor:default;filter:none}
       if (k === "names") Object.keys(s.names).forEach(function (n) { if (obj.names[n]) s.names[n] = obj.names[n]; });
       else s[k] = obj[k];
     });
+    // choices with no default of their own: where proxies are made, and the Razer's addresses
+    if (obj && typeof obj === "object") ["proxies_auto", "proxies_where", "proxies_res", "proxies_pick", "razer_url", "razer_sync_url"]
+      .forEach(function (k) { if (obj[k] !== undefined && obj[k] !== null) s[k] = obj[k]; });
     settings = s;
     if (!Array.isArray(s.templates)) s.templates = [];
     if (s.template >= s.templates.length) s.template = -1;

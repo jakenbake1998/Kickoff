@@ -18,8 +18,10 @@ import copy
 import concurrent.futures as cf
 import csv
 import datetime
+import filecmp
 import fractions
 import hashlib
+import html
 import json
 import math
 import os
@@ -42,7 +44,7 @@ from typing import Optional
 import numpy as np
 from scipy import ndimage, signal
 
-VERSION = "0.5.79"
+VERSION = "0.5.82"
 
 # ---------------------------------------------------------------- constants
 
@@ -383,6 +385,16 @@ def fmt_frames(frames, fps):
     s = frames // base
     tc = "%02d:%02d:%02d:%02d" % (s // 3600, (s // 60) % 60, s % 60, ff)
     return ("-" if neg else "") + tc
+
+
+def drop_label(frames, fps):
+    """Drop-frame timecode label (29.97 / 59.94) for a frame count: 107892 at 29.97 is 01:00:00;00."""
+    base = int(round(fps))
+    skip = base // 15                            # labels skipped each minute, but not every tenth
+    ten, rest = divmod(frames, base * 600 - 9 * skip)
+    frames += 9 * skip * ten + (skip * ((rest - skip) // (base * 60 - skip)) if rest >= skip else 0)
+    s = frames // base
+    return "%02d:%02d:%02d;%02d" % (s // 3600, s // 60 % 60, s % 60, frames % base)
 
 
 def path_to_url(path, path_maps):
@@ -4940,6 +4952,15 @@ def prproj_to_xml(src, out):
             return "sequence", ref(ss.find("Sequence"))
         return None, None
 
+    def clip_channels(c):
+        """The file channels (from 1) an audio clip plays: Premiere lists them as its secondary contents."""
+        out = []
+        for x in c.findall("SecondaryContents/SecondaryContentItem") if c is not None else []:
+            sc = ref(x)
+            if sc is not None:
+                out.append(num(sc, "ChannelIndex") + 1)
+        return list(dict.fromkeys(out)) or [1]
+
     files = {}                                   # media element -> <file> (first full, then by id)
     seq_ids = {}                                 # sequence element -> id
 
@@ -5022,6 +5043,7 @@ def prproj_to_xml(src, out):
                     continue
                 ct = tr.find("ClipTrack")
                 te = ET.SubElement(km, "track")
+                extra = []                       # audio: one more track per further channel, right below
                 if ct is not None and (ct.findtext("Track/IsMuted") == "true" or ct.findtext("Track/Muted") == "true"):
                     ET.SubElement(te, "enabled").text = "FALSE"
                 items = ct.find("ClipItems/TrackItems") if ct is not None else None
@@ -5065,10 +5087,25 @@ def prproj_to_xml(src, out):
                     ET.SubElement(ci, "out").text = str(i1)
                     if sk == "media":
                         file_el(ci, src_el, fps)
-                        if kind == "audio":
+                        if kind == "audio":      # the file channels this clip plays, one mono clip each
+                            chs = clip_channels(clip)
+                            ci.set("premiereChannelType", "mono")
                             stt = ET.SubElement(ci, "sourcetrack")
                             ET.SubElement(stt, "mediatype").text = "audio"
-                            ET.SubElement(stt, "trackindex").text = "1"
+                            ET.SubElement(stt, "trackindex").text = str(chs[0])
+                            for k, ch in enumerate(chs[1:]):
+                                if k >= len(extra):
+                                    extra.append(ET.SubElement(km, "track"))
+                                    if te.find("enabled") is not None:
+                                        ET.SubElement(extra[k], "enabled").text = te.findtext("enabled")
+                                tick += 1
+                                more = copy.deepcopy(ci)
+                                more.set("id", "clipitem-%d" % tick)
+                                fe = more.find("file")
+                                for x in list(fe):
+                                    fe.remove(x)
+                                more.find("sourcetrack/trackindex").text = str(ch)
+                                extra[k].append(more)
                     else:
                         ET.SubElement(ci, "sequence", id=seq_id(src_el))
                     end_all = max(end_all, s1)
@@ -5188,6 +5225,12 @@ def fcpxml_to_xml(src, out):
             # inside a connected clip, everything stays on that clip's lane
             ln = lane0 if lane is None or lane0 != 0 else int(lane)
             off, st, du = fcp_time(e.get("offset")), fcp_time(e.get("start")), fcp_time(e.get("duration"))
+            if e.get("start") is None:           # left out: the clip starts where its media does
+                if tag in ("asset-clip", "video", "audio") and assets.get(e.get("ref")) is not None:
+                    st = fcp_time(assets[e.get("ref")].get("start"))
+                elif tag == "ref-clip" and medias.get(e.get("ref")) is not None:
+                    nsq = medias[e.get("ref")].find("sequence")
+                    st = fcp_time(nsq.get("tcStart")) if nsq is not None else 0.0
             t0 = tmap(off)
             w = (max(window[0], t0), min(window[1], t0 + du)) if du else window
             if w[1] - w[0] <= 1e-9 and tag != "spine":
@@ -5209,7 +5252,8 @@ def fcpxml_to_xml(src, out):
                             src_in = st + (w[0] - t0) - fcp_time(a.get("start"))
                             items.append({"kind": kind, "start": w[0], "end": w[1], "in": src_in, "asset": a,
                                           "lane": ln, "on": not eoff and not (kind == "audio" and emuted),
-                                          "name": e.get("name") or a.get("name"), "chs": channels(e, a)})
+                                          "name": e.get("name") or a.get("name"), "chs": channels(e, a),
+                                          "df": e.get("tcFormat") == "DF"})
                 # connected clips ride on this one, in its own local time
                 flatten(list(e), emap, window, ln, items, kinds, muted, off_)
             elif tag in ("clip", "sync-clip", "gap", "spine", "ref-clip"):
@@ -5280,7 +5324,7 @@ def fcpxml_to_xml(src, out):
             ft = ET.SubElement(f, "timecode")
             rate_el(ft, afps)
             ET.SubElement(ft, "frame").text = str(int(round(fcp_time(a.get("start")) * afps)))
-            ET.SubElement(ft, "displayformat").text = "NDF"
+            ET.SubElement(ft, "displayformat").text = "DF" if it["df"] and int(round(afps)) in (30, 60) and afps % 1 else "NDF"
             fmd = ET.SubElement(f, "media")
             if a.get("hasVideo") == "1":
                 ET.SubElement(ET.SubElement(fmd, "video"), "samplecharacteristics")
@@ -5314,7 +5358,7 @@ def fcpxml_to_xml(src, out):
         tce = ET.SubElement(el, "timecode")
         rate_el(tce, fps)
         ET.SubElement(tce, "frame").text = str(int(round(tc0 * fps)))
-        ET.SubElement(tce, "displayformat").text = "NDF"
+        ET.SubElement(tce, "displayformat").text = "DF" if sq.get("tcFormat") == "DF" and int(round(fps)) in (30, 60) and fps % 1 else "NDF"
         media = ET.SubElement(el, "media")
         n = 0
         for kind in ("video", "audio"):
@@ -5426,7 +5470,9 @@ def xml_to_fcpxml(xml, out):
         ends = [int(c.findtext("end") or 0) for c in s.iter("clipitem")]
         dur = max([dur] + ends)
         sp = ET.SubElement(parent, "spine")
-        gap = ET.SubElement(sp, "gap", name="Gap", offset="0s", start="0s", duration=frac(dur, sfps))
+        # a spine's offsets count from the sequence's start timecode (01:00:00:00), not from 0
+        gap = ET.SubElement(sp, "gap", name="Gap", offset=frac(int(s.findtext("timecode/frame") or 0), sfps),
+                            start="0s", duration=frac(dur, sfps))
         for kind, sign in (("video", 1), ("audio", -1)):
             for ti, t in enumerate(s.findall("media/%s/track" % kind), 1):
                 t_on = (t.findtext("enabled") or "TRUE") != "FALSE"
@@ -5444,7 +5490,7 @@ def xml_to_fcpxml(xml, out):
                             continue
                         mid = media_for(ns)
                         el = ET.SubElement(gap, "ref-clip", ref=mid, name=ns.findtext("name") or "Nest",
-                                           start=frac(i0, sfps), **attrs)
+                                           start=nest_start(ns, i0, sfps), **attrs)
                         if kind == "audio":
                             el.set("srcEnable", "audio")
                         elif ns.find("media/audio/track") is not None:
@@ -5471,6 +5517,14 @@ def xml_to_fcpxml(xml, out):
                     if not on:
                         el.set("enabled", "0")
         return sfps, dur
+
+    def nest_start(ns, i0, sfps):
+        """Where a nest's clip starts, in the nest's own timecode (it counts from its start timecode)."""
+        nfps = xml_fps(ns) if ns.find("rate") is not None else sfps
+        tcf = int(ns.findtext("timecode/frame") or 0)
+        if abs(nfps - sfps) < 0.001:
+            return frac(tcf + i0, sfps)
+        return frac(tcf * sfps / nfps + i0, sfps)
 
     def media_for(ns):
         k = ns.get("id") or id(ns)
@@ -5499,7 +5553,7 @@ def xml_to_fcpxml(xml, out):
         _, dur = spine_of(s, sq)
         sq.set("duration", frac(dur, sfps))
         sq.set("tcStart", frac(int(s.findtext("timecode/frame") or 0), sfps))
-        sq.set("tcFormat", "NDF")
+        sq.set("tcFormat", "DF" if s.findtext("timecode/displayformat") == "DF" else "NDF")
     # resources must come before they're used: formats, then assets, then compound clips (in order made)
     order = {"format": 0, "asset": 1, "media": 2}
     kids = sorted(list(res), key=lambda e: order.get(e.tag, 3))
@@ -5571,7 +5625,8 @@ def premiere_polish(xm):
             tc.insert(0, rate_el(fps))
         if tc.find("string") is None:
             tc.append(ET.Element("string"))
-        tc.find("string").text = fmt_frames(int(tc.findtext("frame") or 0), fps)
+        n_ = int(tc.findtext("frame") or 0)
+        tc.find("string").text = drop_label(n_, fps) if tc.findtext("displayformat") == "DF" else fmt_frames(n_, fps)
         if tc.find("displayformat") is None:
             ET.SubElement(tc, "displayformat").text = "NDF"
         order(tc, ["rate", "string", "frame", "displayformat"])
@@ -6282,13 +6337,23 @@ def fcpxml_prep(src, out, near=None):
     m = re.search(r'<fcpxml version="(\d+)\.(\d+)"', text)
     if m and (int(m.group(1)), int(m.group(2))) > (1, 11):
         text = text.replace(m.group(0), '<fcpxml version="1.11"', 1)
+    lengths = {}                                 # src -> the length the edit says that file has
+    try:
+        for a in ET.fromstring(text.encode("utf-8")).iter("asset"):
+            mr = a.find("media-rep")
+            lengths[(mr.get("src") if mr is not None else None) or a.get("src")] = fcp_time(a.get("duration"))
+    except (ET.ParseError, ValueError):
+        pass
     srcs = sorted(set(re.findall(r'src="(file://[^"]+)"', text)))
-    missing = {}
+    missing = {}                                 # src as written in the file -> the path it names
     for u in srcs:
-        p = url_to_path(u.replace("file://localhost", "file://"))
-        if not os.path.exists(p):           # matched by name without the extension: a camera's .MP4
-            missing.setdefault(os.path.splitext(os.path.basename(p))[0].lower(), []).append(u)   # can be FCP's .mov
+        p = url_to_path(html.unescape(u).replace("file://localhost", "file://"))
+        if not os.path.exists(p):
+            missing[u] = p
     if missing:
+        # matched by name without the extension: a camera's .MP4 can be Final Cut's .mov
+        key = lambda p: os.path.splitext(os.path.basename(p))[0].lower()
+        names = collections.Counter(key(p) for p in missing.values())
         here = near or os.path.dirname(os.path.abspath(src.rstrip("/")))
         if here.endswith(".fcpxmld"):
             here = os.path.dirname(here)
@@ -6300,25 +6365,61 @@ def fcpxml_prep(src, out, near=None):
             roots += [os.path.join("/Volumes", v) for v in sorted(os.listdir("/Volumes"))
                       if not v.startswith(".") and os.path.join("/Volumes", v) not in roots
                       and not os.path.islink(os.path.join("/Volumes", v))]
-        found = {}
+        cands = collections.defaultdict(list)
         for root in roots:
             for dp, dns, fns in os.walk(root):
                 dns[:] = [d for d in dns if not d.startswith(".") and not re.search(r"(?i)prox(y|ies)|render|cache", d)
                           and dp.count(os.sep) - root.count(os.sep) < 7]
                 for fn in fns:
                     k, ext = os.path.splitext(fn.lower())
-                    if k in missing and k not in found and ext in MEDIA_EXT | AUDIO_EXT:
-                        found[k] = os.path.join(dp, fn)
-                if len(found) == len(missing):
-                    break
-            if len(found) == len(missing):
+                    if k in names and not fn.startswith(".") and ext in MEDIA_EXT | AUDIO_EXT:
+                        full = os.path.join(dp, fn)
+                        if full not in cands[k]:
+                            cands[k].append(full)
+            if all(len(cands[k]) >= n for k, n in names.items()):
                 break
-        for k, us in missing.items():
-            if k in found:
-                for u in us:
-                    text = text.replace('src="%s"' % u, 'src="%s"' % path_to_url(found[k], []).replace("file://localhost", "file://"))
+
+        def alike(a, b):
+            """How many folders in a row, from the file up, two paths share."""
+            x, y = (os.path.dirname(p).lower().split(os.sep)[::-1] for p in (a, b))
+            return next((i for i, (m_, n_) in enumerate(zip(x, y)) if m_ != n_), min(len(x), len(y)))
+
+        def length_off(u, p):
+            want = lengths.get(html.unescape(u)) or 0
+            info = ffprobe_json(p) if want else None
+            return abs(float(((info or {}).get("format") or {}).get("duration") or 0) - want) if info else None
+        found, unsure = {}, 0
+        for k, n in names.items():
+            us = [u for u in missing if key(missing[u]) == k]
+            if n == 1 and len(cands[k]) == 1:
+                found[us[0]] = cands[k][0]
+                continue
+            # the same name on several cards (C0001): the length has to fit, then the folders decide,
+            # and one file is never used for two clips
+            pairs = []
+            for u in us:
+                for p in cands[k]:
+                    off = length_off(u, p)
+                    if off is None or off < 0.5:
+                        pairs.append((alike(missing[u], p), off is not None, u, p))
+            pairs.sort(key=lambda t: (-t[0], not t[1]))
+            taken = set()
+            for score, known, u, p in pairs:
+                if u in found or p in taken:
+                    continue
+                rivals = [q for q in pairs if q[2] == u and q[3] != p and q[3] not in taken and q[0] == score]
+                if rivals or (score == 0 and not known):
+                    continue                         # can't tell which one it is: better offline than wrong
+                found[u] = p
+                taken.add(p)
+            unsure += sum(1 for u in us if u not in found and cands[k])
+        for u, p in found.items():
+            text = text.replace('src="%s"' % u, 'src="%s"' % html.escape(
+                path_to_url(p, []).replace("file://localhost", "file://")))
         if found:
             notes.append("Found %d media files in new places and linked them" % len(found))
+        if unsure:
+            notes.append("%d of the missing files share a name with others and Kickoff couldn't tell which is which" % unsure)
         if len(found) < len(missing):
             notes.append("%d media files aren't on this Mac, so they're offline" % (len(missing) - len(found)))
     with open(out, "w", encoding="utf-8") as fh:
@@ -6829,6 +6930,45 @@ def ffprobe_json(path):
         return None
 
 
+def progress_file(out):
+    """Where a proxy being made says how far it is, for the Kickoff panel: a hidden file beside it."""
+    return os.path.join(os.path.dirname(out), "." + os.path.basename(out) + ".progress")
+
+
+def run_with_progress(cmd, out, total):
+    """Run an ffmpeg command, writing {"done": 0..1, "elapsed": seconds} to progress_file(out) about
+    once a second. Returns (exit code, stderr text)."""
+    pf, t0, last = progress_file(out), time.time(), 0.0
+
+    def tell(done):
+        try:
+            with open(pf + ".tmp", "w") as fh:
+                json.dump({"done": round(done, 4), "elapsed": round(time.time() - t0, 1)}, fh)
+            os.replace(pf + ".tmp", pf)
+        except OSError:
+            pass
+    tell(0.0)
+    with tempfile.TemporaryFile() as err, DRIVE_READS:
+        p = subprocess.Popen(cmd[:1] + ["-progress", "pipe:1", "-nostats"] + cmd[1:], stdout=subprocess.PIPE, stderr=err)
+        try:
+            for line in p.stdout:
+                m = re.match(rb"out_time_us=(\d+)", line)
+                if m and total and time.time() - last >= 1.0:
+                    last = time.time()
+                    tell(min(1.0, int(m.group(1)) / 1e6 / total))
+            p.wait()
+        finally:
+            if p.poll() is None:
+                p.kill()
+            for x in (pf, pf + ".tmp"):
+                try:
+                    os.remove(x)
+                except OSError:
+                    pass
+        err.seek(0)
+        return p.returncode, err.read().decode("utf-8", "replace")
+
+
 def make_proxy(src, out, res="720"):
     """One ProRes Proxy for src at out (720 or 1080 lines high, the clip's own aspect), with the
     clip's timecode and its audio exactly as the camera recorded it: the same streams with the same
@@ -6893,13 +7033,13 @@ def make_proxy(src, out, res="720"):
     cmd += ["-map_metadata", "-1", "-movflags", "+write_colr"]
     os.makedirs(os.path.dirname(out), exist_ok=True)
     tmp = out[:-4] + ".kickoff-part.mov"
-    r = run(cmd + [tmp])
-    if r.returncode != 0 or not os.path.exists(tmp):
+    code, errs = run_with_progress(cmd + [tmp], out, float((info.get("format") or {}).get("duration") or 0))
+    if code != 0 or not os.path.exists(tmp):
         try:
             os.remove(tmp)
         except OSError:
             pass
-        err = r.stderr.decode("utf-8", "replace").strip().splitlines()
+        err = errs.strip().splitlines()
         return "ffmpeg stopped: %s" % (err[-1] if err else "no reason given")
     os.replace(tmp, out)
     return ""
@@ -6972,6 +7112,7 @@ def sync_on_razer(argv, args):
         if a == "drive" and prev == "--xml-dir":
             parts = os.path.abspath(args.paths[0]).split(os.sep)
             if len(parts) < 3 or parts[1] != "Volumes":
+                log("Running on this Mac, not the Razer: the footage is on this Mac's own disk")
                 return None
             a = os.sep.join(parts[:3])
         elif prev in ("-j", "--jobs"):          # the Razer picks its own worker count
@@ -6983,6 +7124,9 @@ def sync_on_razer(argv, args):
         out.append(a)
     if not paths or not all(p.startswith("/Volumes/") for p in paths) \
             or not all(os.path.abspath(p).startswith("/Volumes/") for p in args.paths):
+        local = next((p for p in paths + [os.path.abspath(p) for p in args.paths] if not p.startswith("/Volumes/")), "")
+        log("Running on this Mac, not the Razer: %s is on this Mac's own disk, which the Razer can't reach"
+            % (local or "the footage"))
         return None
     try:
         hello = call("/api/kickoff/ping", timeout=3)
@@ -7204,8 +7348,14 @@ def main(argv=None):
                                                        args.name or os.path.basename(args.clips.rstrip("/\\"))))
     # Other projects (setup) never uses a song: it always builds the whole project fresh (it only reads
     # each clip once, so that's quick), never "adding" to an earlier music video run's song (Jake, 2026-11-16)
+    before = args.clips, args.out, args.xml_out
     state, restrict = (None, None) if args.rebuild or args.mode in ("narrative", "setup") \
         else load_state(args, out_given)
+    why = new_start(args, state) if state else ""
+    if why:
+        log("%s, so this builds the whole project new instead of adding to the last one" % why)
+        state = restrict = None
+        args.clips, args.out, args.xml_out = before
     mark_exports(args.out, args.clips)
     project_name = args.name or (state or {}).get("project") or os.path.basename(args.clips.rstrip("/\\")) or "Sync"
 
@@ -7552,6 +7702,8 @@ NARR_DEEP_GROUPS = 2    # sound groups a clip the landmarks couldn't place gets 
 NARR_GROUP_S = 1800.0   # sound files are searched in groups of at most this much audio (memory stays bounded)
 MEMORY_LIMIT = 0.4      # stop before the engine holds more than this share of the Mac's memory
 SWAP_LIMIT_GB = 6.0     # ... or pushes this much more of the Mac's memory out to disk
+SWAP_OWN_SHARE = 0.15   # below this share of the memory, that swapping is other apps' (Premiere), not Kickoff's
+SWAP_HARD_GB = 16.0     # ... but past this much, stop whoever is behind it: the Mac is close to freezing
 
 
 class MemoryGuard(Exception):
@@ -7588,9 +7740,17 @@ def memory_check():
     if total and peak > MEMORY_LIMIT * total:
         raise MemoryGuard("Kickoff stopped itself: it needed more memory than is safe on this Mac (%.0f of %.0f GB). "
                           "Try fewer sound files or one scene folder at a time." % (peak / 2**30, total / 2**30))
-    if swap is not None and _mem["swap0"] is not None and swap - _mem["swap0"] > SWAP_LIMIT_GB:
+    grown = swap - _mem["swap0"] if swap is not None and _mem["swap0"] is not None else 0
+    if grown > SWAP_LIMIT_GB and total and peak < SWAP_OWN_SHARE * total and grown < SWAP_HARD_GB:
+        # the swapping isn't Kickoff's: Premiere, Resolve or a render is holding the memory
+        if not _mem.get("told"):
+            _mem["told"] = True
+            log("The Mac is low on memory because of other apps (Kickoff itself is using %.1f GB). Quitting "
+                "Premiere or Resolve will speed this up" % (peak / 2**30))
+        return
+    if grown > SWAP_LIMIT_GB:
         raise MemoryGuard("Kickoff stopped itself: the Mac was running out of memory (%.0f GB pushed to disk). "
-                          "Try fewer sound files or one scene folder at a time." % (swap - _mem["swap0"]))
+                          "Quit Premiere or other big apps and run it again, or try one scene folder at a time." % grown)
 NARR_GAP_S = 2.0        # silence between audio files while listening, and between them on the timeline
 SCENE_GAP_S = 60.0      # Narrative Sync sequence: black between one drive folder's takes (one marker) and the next
 
@@ -8597,6 +8757,34 @@ def load_state(args, out_given):
                 "it" if len(restrict) == 1 else "them"))
             return st, restrict
     return None, None
+
+
+def new_start(args, state):
+    """Why a run on a folder that was set up before isn't adding cards to it ("" when it is): Music
+    video on a project set up without a song, or a different song than it was synced to (a new mix)."""
+    if args.mode != "music":
+        return ""
+    if state.get("mode") == "setup":
+        return "This folder was only set up before, never synced to a song"
+    old, new = state.get("master"), args.master
+    if not new or not old:
+        return ""
+    old = local_path(old if os.path.isabs(old) else os.path.join(args.clips, old))
+    new = os.path.abspath(new)
+    if os.path.exists(old):
+        if os.path.samefile(old, new) or same_bytes(old, new):
+            return ""
+    elif os.path.basename(old) == os.path.basename(new):    # the song was moved: carry on with it there
+        state["master"] = mac_path(new)
+        return ""
+    return "The song is %s now, not %s" % (os.path.basename(new), os.path.basename(old))
+
+
+def same_bytes(a, b):
+    try:
+        return filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
 
 
 def save_state(args, name, clips, labels, seq_fps, preroll, audio_files, prev=None, cards=None, adds=0):

@@ -35,6 +35,9 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 .why.badtext{color:var(--bad)}
 .grow{flex:1;min-width:0}
 .px{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pbar{height:6px;background:var(--panel);border-radius:3px;overflow:hidden;margin:5px 0 4px}
+.pbar i{display:block;height:100%;background:var(--accent);border-radius:3px;transition:width .8s linear}
+.now{margin:0 0 6px} .now:empty{display:none} .now .row{border-bottom:0}
 .show{flex:none;font-size:11px;padding:3px 8px;align-self:center}
 button.make{border-color:var(--accent);color:var(--accent)}
 button:disabled{opacity:.5;cursor:default}
@@ -96,6 +99,7 @@ button.big:hover{color:#17191d;filter:brightness(1.08)}
     <div class="hero"><span class="count" id="count">0</span><span class="label" id="label">proxies attached</span></div>
     <div class="bar"><div class="fill" id="fill"></div></div>
     <div class="chips" id="chips"></div>
+    <div class="now" id="now"></div>
     <button id="showList" class="link">Show every clip</button>
     <div class="list" id="list" style="display:none"></div>
   </div>
@@ -200,21 +204,42 @@ function getJobs(base) {
   return fetch(base + "/api/jobs").then(function (r) { return r.json(); }).then(function (j) { return j.jobs || []; });
 }
 
+// whether the proxy at p can only be this clip's: it sits under the clip's own folder, and no other video there
+// has a name that fits it as well (C0001 on two cards, C0001.MP4 beside C0001.MOV, A001 beside A001_B). A
+// proxy in a shared folder may be another clip's good one, so it's never offered for the Trash.
+function ownProxy(p, clip) {
+  var dir = path.dirname(clip);
+  if (!p || p === clip || p.indexOf(dir + "/") !== 0) return false;
+  var ps = stem(p), cs = stem(clip);
+  if (ps.indexOf(cs) !== 0) return false;
+  return !ls(dir).some(function (e) {
+    var o = stem(e.name);
+    return e.isFile() && VID.test(e.name) && path.join(dir, e.name) !== clip && path.join(dir, e.name) !== p &&
+      o.length >= cs.length && ps.indexOf(o) === 0;
+  });
+}
+// two jobs for one clip (found on the drive, and made since): the one still being made counts first, then a
+// checked one, then the newest refusal
+function jobRank(j) {
+  if (j.problem) return 1;
+  if (j.verified) return 2;
+  return j.where || (j.id && !j.local) ? 3 : 0;
+}
 async function tick() {
   if (busy) return;
   busy = true;
   var offline = false;
   try {
     var files = fs.existsSync(DIR) ? fs.readdirSync(DIR).filter(function (f) { return /\.json$/.test(f); }) : [];
-    var sets = [];
+    var sets = [], runs = {};
     for (var fi = 0; fi < files.length; fi++) {
       var fp = path.join(DIR, files[fi]), d;
       try { d = JSON.parse(fs.readFileSync(fp, "utf8")); } catch (e) { continue; }
-      if (force && !d.jobs.some(function (j) { return j.local; })) d.jobs.forEach(function (j) { delete j.problem; delete j.verified; });
+      if (force) d.jobs.forEach(function (j) { if (!j.local) { delete j.problem; delete j.verified; } });
       if (d.pending) await startPending(d);
       for (var mi = 0; mi < d.jobs.length; mi++) {
         var mj = d.jobs[mi];
-        if ((mj.where === "mac" || mj.where === "rzw") && !mj.verified && !mj.problem) await checkFile(mj);
+        if ((mj.where === "mac" || mj.where === "rzw") && !mj.verified && !mj.problem) await checkFile(mj, runs);
       }
       var open = d.jobs.filter(function (j) { return j.id && !j.verified && !j.problem && !j.local && !j.where; });
       if (open.length) {
@@ -246,42 +271,75 @@ async function tick() {
     if (ready.length) {
       try { inProj = JSON.parse(await evalHost("kickoffSync(" + JSON.stringify(JSON.stringify(ready)) + ")")) || {}; } catch (e) { inProj = {}; }
     }
-    // a remade proxy is attached: the bad one it replaced goes to the Trash (listed when you confirmed)
+    // a remade proxy is attached: the bad one it replaced goes to the Trash (listed when you confirmed),
+    // unless any clip in the project uses it or it may be another clip's
+    var all = [], attached = null;
+    try { all = JSON.parse(await evalHost("kickoffAll()")) || []; attached = {}; all.forEach(function (c) { if (c[1]) attached[c[1]] = 1; }); } catch (e) { all = []; }
+    if (attached && attached["?"]) attached = null;    // a proxy Premiere wouldn't name: trash nothing
     for (var si = 0; si < sets.length; si++) {
       var dirty = false;
       sets[si].d.jobs.forEach(function (j) {
-        if (j.replaces && !j.trashed && j.verified && inProj[j.clip] === "on") { trash(j.replaces); j.trashed = true; dirty = true; }
+        if (!j.replaces || j.trashed || !j.verified || inProj[j.clip] !== "on") return;
+        j.trashed = dirty = true;
+        if (attached && !attached[j.replaces] && ownProxy(j.replaces, j.clip)) trash(j.replaces);
       });
       if (dirty) fs.writeFileSync(sets[si].file, JSON.stringify(sets[si].d, null, 1));
     }
-    var all = [];
-    try { all = JSON.parse(await evalHost("kickoffAll()")) || []; } catch (e) { all = []; }
     var only = await scopePaths();
     if (only) all = all.filter(function (c) { return only[c[0]]; });
     var byClip = {};
     sets.sort(function (a, b) { return a.mtime - b.mtime; }).forEach(function (s) {
-      s.d.jobs.forEach(function (j) { byClip[j.clip] = j; });     // the newest set's job wins
+      s.d.jobs.forEach(function (j) { 
+        var had = byClip[j.clip];
+        if (!had || jobRank(j) > jobRank(had) || (jobRank(j) === jobRank(had) && (j.queued || 0) >= (had.queued || 0))) byClip[j.clip] = j;
+      });
     });
     render(all, byClip, offline);
   } finally { busy = false; }
 }
 
+// how far a proxy being made is: the engine keeps a small hidden file beside it, on the Mac or the Razer
+var live = [], waiting = 0;
+function progressOf(out) {
+  try { return JSON.parse(fs.readFileSync(path.join(path.dirname(out), "." + path.basename(out) + ".progress"), "utf8")); } catch (e) { return null; }
+}
+function mmss(s) {
+  s = Math.max(0, Math.round(s));
+  var h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = ("0" + s % 60).slice(-2);
+  return h ? h + ":" + ("0" + m).slice(-2) + ":" + x : m + ":" + x;
+}
+function showProgress() {
+  live.forEach(function (r, i) {
+    var p = progressOf(r.out) || r.prog;             // gone for a moment while it's written, or just finished
+    if (!p) return;
+    r.prog = p;
+    var left = p.done > 0.01 ? p.elapsed * (1 - p.done) / p.done : null;
+    $("pb" + i).style.width = (100 * p.done).toFixed(1) + "%";
+    var t = Math.floor(100 * p.done) + "% \u00b7 " + mmss(p.elapsed) + " elapsed" + (left === null ? "" : " \u00b7 " + mmss(left) + " left");
+    // the ones still waiting, at this one's pace
+    if (left !== null && waiting && r.dur) t += " \u00b7 " + mmss(left + waiting * p.elapsed / (p.done * r.dur)) + " for all of them";
+    $("pt" + i).textContent = t;
+  });
+}
 var missing = [];
 function render(all, byClip, offline) {
-  var rows = [], n = { on: 0, run: 0, wait: 0, bad: 0, none: 0 };
+  var rows = [], n = { on: 0, run: 0, queue: 0, bad: 0, none: 0 };
   missing = [];
   all.forEach(function (c) {
-    var clip = c[0], px = c[1], j = byClip[clip], st, why, file = "";
+    var clip = c[0], px = c[1], j = byClip[clip], st, why, file = "", prog = null;
     if (px) { st = "on"; why = "attached" + (j && j.warn && j.proxy === px ? " (relinking by hand won't work: " + j.warn + ")" : ""); file = px === "?" ? "" : px; }
     else if (j && j.problem) { st = "bad"; why = j.problem; file = j.proxy || ""; }
     else if (j && j.verified) { st = "bad"; why = "Premiere wouldn't take this proxy"; file = j.proxy || ""; }
-    else if (j && j.where === "mac") { st = "run"; why = "rendering on this Mac"; }
-    else if (j && j.where === "rzw") { st = "run"; why = "rendering on the Razer"; }
+    else if (j && (j.where === "mac" || j.where === "rzw")) {
+      prog = progressOf(j.proxy);
+      st = prog ? "run" : "queue";
+      why = (prog ? "rendering on " : "waiting its turn on ") + (j.where === "mac" ? "this Mac" : "the Razer");
+    }
     else if (j && j.id && !j.local) { st = "run"; why = j.razer === "running" ? "rendering on the Razer" + (j.stage ? " " + j.stage : "") : "waiting on the Razer"; }
     else { st = "none"; why = "no proxy"; }
-    if (st === "bad" || st === "none") missing.push({ clip: clip, bad: st === "bad" ? file : "" });
+    if (st === "bad" || st === "none") missing.push({ clip: clip, bad: st === "bad" && file && fs.existsSync(file) && ownProxy(file, clip) ? file : "" });
     n[st]++;
-    rows.push({ st: st, why: why, name: path.basename(clip), file: file });
+    rows.push({ st: st, why: why, name: path.basename(clip), file: file, out: st === "run" && j && j.where ? j.proxy : "", dur: j ? j.dur || 0 : 0 });
   });
   var total = rows.length;
   var noSeq = scope === "seq" && seqInfo && seqInfo.err;
@@ -295,18 +353,25 @@ function render(all, byClip, offline) {
     (n.on === total && total ? ", all done" : "");
   $("fill").style.width = total ? (100 * n.on / total) + "%" : "0";
   $("fill").className = "fill" + (total && n.on === total ? " done" : "");
-  var chips = [["run", n.run, "rendering"], ["bad", n.bad, "refused"], ["wait", n.none, "no proxy"]];
+  var chips = [["run", n.run, "rendering"], ["wait", n.queue, "waiting"], ["bad", n.bad, "refused"], ["wait", n.none, "no proxy"]];
   $("chips").innerHTML = chips.filter(function (c) { return c[1]; }).map(function (c) {
     return '<span class="chip"><span class="dot ' + c[0] + '"></span>' + c[1] + " " + c[2] + "</span>";
   }).join("");
   $("make").style.display = missing.length ? "" : "none";
   if (!missing.length) $("choose").style.display = "none";     // nothing left to make: drop an open question
   $("make").textContent = "Create missing proxies (" + missing.length + ")";
-  var order = { bad: 0, none: 1, run: 2, on: 3 };
+  live = rows.filter(function (r) { return r.out; });
+  waiting = rows.filter(function (r) { return r.st === "queue"; }).reduce(function (s, r) { return s + r.dur; }, 0);
+  $("now").innerHTML = live.map(function (r, i) {
+    return '<div class="row"><span class="dot run"></span><div class="grow"><div class="name">' + esc(r.name) +
+      '</div><div class="pbar"><i id="pb' + i + '"></i></div><div class="why" id="pt' + i + '">' + esc(r.why) + "</div></div></div>";
+  }).join("");
+  showProgress();
+  var order = { bad: 0, none: 1, run: 2, queue: 3, on: 4 };
   rows.sort(function (a, b) { return order[a.st] - order[b.st] || a.name.localeCompare(b.name); });
   $("list").innerHTML = rows.map(function (r) {
     var where = r.file ? '<div class="px">' + esc(path.basename(r.file)) + "  in  " + esc(path.dirname(r.file)) + "</div>" : "";
-    return '<div class="row"><span class="dot ' + (r.st === "none" ? "wait" : r.st) + '"></span><div class="grow"><div class="name">' + esc(r.name) +
+    return '<div class="row"><span class="dot ' + (r.st === "none" || r.st === "queue" ? "wait" : r.st) + '"></span><div class="grow"><div class="name">' + esc(r.name) +
       '</div><div class="why' + (r.st === "bad" ? " badtext" : "") + '">' + esc(r.why) + "</div>" + where + "</div>" +
       (r.file ? '<button class="show" data-path="' + esc(r.file) + '">Show in Finder</button>' : "") + "</div>";
   }).join("");
@@ -337,12 +402,13 @@ async function razerUp(base) { try { await getJobs(base); return true; } catch (
 // exactly as the camera recorded them), one at a time; each file appears only when it's complete
 var SUPPORT = path.join(HOME, "Library/Application Support/Kickoff");
 async function plan(list, d, where) {
-  var pairs = [], jobs = [];
+  var pairs = [], jobs = [], taken = {};
   for (var i = 0; i < list.length; i++) {
     var m = list[i], dir = path.join(path.dirname(m.clip), "Proxies"), stem = path.basename(m.clip).replace(/\.[^.]+$/, "");
     var out = path.join(dir, stem + "_Proxy.mov"), k = 1;
-    while (fs.existsSync(out) || fs.existsSync(out + ".failed.txt")) out = path.join(dir, stem + "_Proxy_" + (++k) + ".mov");
+    while (taken[out] || fs.existsSync(out) || fs.existsSync(out + ".failed.txt")) out = path.join(dir, stem + "_Proxy_" + (++k) + ".mov");
     var o = await probe(m.clip) || {};
+    taken[out] = 1;
     pairs.push(m.clip, out);
     jobs.push({ where: where, clip: m.clip, proxy: out, tc: o.tc || m.tc || "", fps: o.fps || m.fps || 24, dur: o.dur || m.dur || 0,
                 aud: o.aud, replaces: m.bad || "", queued: Date.now() });
@@ -364,7 +430,9 @@ async function queueMac(list, d) {
   var env = Object.assign({}, process.env, { PATH: "/opt/homebrew/bin:/usr/local/bin:" + (process.env.PATH || "/usr/bin:/bin") });
   var child = cp.spawn("/usr/bin/nice", ["-n", "10", py, engine, "--mode", "proxy", "--res", resFor(d), "--"].concat(pl.pairs),
                        { detached: true, stdio: ["ignore", log, log], env: env });
+  child.on("error", function () {});
   child.unref();
+  pl.jobs.forEach(function (j) { j.pid = child.pid; });
   adopt(d, pl.jobs);
   return "Making " + pl.jobs.length + " prox" + (pl.jobs.length === 1 ? "y" : "ies") + " on this Mac. Each attaches here when it's done.";
 }
@@ -383,6 +451,7 @@ async function sendRazer(list, d) {
         body: JSON.stringify({ args: ["--mode", "proxy", "--res", resFor(d), "--"].concat(pl.pairs), settings: {} }) });
       var rj = await rr.json();
       if (!rr.ok || rj.error) return "The Razer couldn't take them: " + (rj.error || "HTTP " + rr.status);
+      pl.jobs.forEach(function (j) { j.rid = rj.id; j.rbase = wbase; });
     } catch (e) { return "The Razer couldn't take them: " + (e.message || e); }
     adopt(d, pl.jobs);
     return "Sent " + pl.jobs.length + " to the Razer. Each attaches here when it's done.";
@@ -425,14 +494,32 @@ async function sendRazer(list, d) {
 
 // a proxy Kickoff is making is done once its file is there (it appears only when complete) and
 // matches its clip, audio included; a failure leaves <proxy>.failed.txt with the reason
-async function checkFile(j) {
-  var failed = j.proxy + ".failed.txt";
+async function makerGone(j, runs) {
+  if (j.where === "mac") {
+    if (j.queued && j.queued < Date.now() - os.uptime() * 1000) return "the Mac restarted before it was created";
+    if (!j.pid) return "";
+    try { process.kill(j.pid, 0); return ""; } catch (e) { return e.code === "ESRCH" ? "stopped before it was created" : ""; }
+  }
+  if (!j.rid) return "";
+  if (!(j.rid in runs)) {
+    runs[j.rid] = "";
+    try {
+      var r = await fetch(j.rbase + "/api/kickoff/jobs/" + j.rid + "?since=999999999");
+      if (r.status === 404) runs[j.rid] = "the Razer restarted before it was created";
+      else if (r.ok && /^(done|failed|cancelled)$/.test((await r.json()).state)) runs[j.rid] = "the Razer stopped before it was created";
+    } catch (e) {}                               // not answering: it may still be working
+  }
+  return runs[j.rid];
+}
+async function checkFile(j, runs) {
+  var failed = j.proxy + ".failed.txt", gone = await makerGone(j, runs);   // asked first: the last file may land in between
   if (fs.existsSync(failed)) {
     try { j.problem = "couldn't create it: " + fs.readFileSync(failed, "utf8").trim(); } catch (e) { j.problem = "couldn't create it"; }
     return;
   }
   if (!fs.existsSync(j.proxy)) {
-    if (Date.now() - (j.queued || 0) > 12 * 3600 * 1000) j.problem = "it was never made";
+    if (gone) j.problem = gone;
+    else if (Date.now() - (j.queued || 0) > 12 * 3600 * 1000) j.problem = "it was never made";
     return;
   }
   var p = await probe(j.proxy), why = check(j, p) || audWhy(j, p);
@@ -446,7 +533,25 @@ async function startPending(d) {
   d.pending = false;
   var list = d.jobs.filter(function (j) { return !j.id && !j.where; });
   d.jobs = d.jobs.filter(function (j) { return j.id || j.where; });
+  // a second sync of the same footage: the proxies made for the first one are still good
+  var todo = [], kept = 0;
+  for (var i = 0; i < list.length; i++) {
+    var m = list[i], dir = path.join(path.dirname(m.clip), "Proxies"), st = stem(m.clip), good = "", o = null;
+    var have = ls(dir).filter(function (e) {
+      var s = stem(e.name);
+      return e.isFile() && VID.test(e.name) && (s === st + "_proxy" || (s.indexOf(st + "_proxy_") === 0 && /^\d+$/.test(s.slice(st.length + 7))));
+    });
+    if (have.length) o = await probe(m.clip);
+    for (var h = 0; o && h < have.length && !good; h++) {
+      var hp = path.join(dir, have[h].name), pp = await probe(hp), jb = { tc: o.tc, fps: o.fps || 24, dur: o.dur, aud: o.aud };
+      if (!check(jb, pp) && !audWhy(jb, pp)) good = hp;
+    }
+    if (good) { kept++; d.jobs.push({ id: "made:" + m.clip, local: true, clip: m.clip, proxy: good, tc: o.tc, fps: o.fps || 24, dur: o.dur, aud: o.aud, queued: Date.now(), verified: true }); }
+    else todo.push(m);
+  }
+  list = todo;
   note = { t: Date.now(), text: "" };
+  if (!list.length) { note.text = kept ? "All " + kept + " proxies were already made." : ""; return; }
   note.text = pk.where === "razer" ? await sendRazer(list, d) : await queueMac(list, d);
 }
 
@@ -583,7 +688,7 @@ async function findOnDrive() {
         }
         if (!cands.length) continue;            // no proxy found for it: left alone, not refused
       }
-      var job = { id: "drive:" + clip, clip: clip, proxy: cands[0], tc: orig.tc, fps: orig.fps || 24, dur: orig.dur, local: true, aud: orig.aud };
+      var job = { id: "drive:" + clip, clip: clip, proxy: cands[0], tc: orig.tc, fps: orig.fps || 24, dur: orig.dur, local: true, aud: orig.aud, queued: Date.now() };
       // the plainest name first (A001_Proxy.mov before A001_Proxy_1.mov)
       cands.sort(function (a, b) { return a.length - b.length || a.localeCompare(b); });
       var why = "";
@@ -592,7 +697,7 @@ async function findOnDrive() {
         why = check(job, pp);
         if (!why) { job.proxy = cands[k]; cache.used[cands[k]] = 1; job.warn = audWhy(job, pp); break; }
       }
-      if (why) job.problem = why + " (" + path.basename(cands[0]) + ")"; else { job.verified = true; n++; }
+      if (why) job.problem = why + " (" + path.basename(cands[0]) + (ownProxy(cands[0], clip) ? ")" : ", which may be another clip's)"); else { job.verified = true; n++; }
       jobs.push(job);
     }
     var name = ((proj || "project").replace(/[^\w\- ]+/g, "_").trim() || "project") + " (on the drive)";
@@ -829,9 +934,11 @@ function lines(stream, fn) {
 }
 // a finished main run (not a Slop Cut, Resolve build or Convert): its XML goes into the open project
 async function importXml(xml) {
-  if (!xml || sync.imported[xml] || !fs.existsSync(xml)) return;
-  sync.imported[xml] = 1;
-  await evalHost("kickoffImport(" + JSON.stringify(xml) + ")");
+  if (!xml || !fs.existsSync(xml)) return;
+  var st = fs.statSync(xml), ver = st.mtimeMs + ":" + st.size;    // a rerun writes the same file again: that's a new import
+  if (sync.imported[xml] === ver) return;
+  sync.imported[xml] = ver;
+  if (String(await evalHost("kickoffImport(" + JSON.stringify(xml) + ")")) !== "1") delete sync.imported[xml];
 }
 function setPausedSync(on) {
   if (!sync.proc) return;
@@ -933,5 +1040,9 @@ document.addEventListener("drop", function (e) { e.preventDefault(); });
 loadApp();
 tick();
 setInterval(tick, 10000);
+setInterval(function () {                       // the bars move every second; a finished one attaches right away
+  if (!live.length) return;
+  if (live.some(function (r) { return !progressOf(r.out) && fs.existsSync(r.out); })) { live = []; tick(); } else showProgress();
+}, 1000);
 </script>
 </body></html>
